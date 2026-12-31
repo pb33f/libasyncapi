@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/pb33f/go-yaml"
 	"github.com/pb33f/libopenapi/index"
@@ -83,6 +84,42 @@ func TestDocumentAliasFailuresRemainVisible(t *testing.T) {
 				assert.Contains(t, fmt.Sprint(doc.Errors()), "missing")
 			}
 		})
+	}
+}
+
+// Each alias points below the next one, and every prefix of that pointer leads through it. Looking it up again for each
+// prefix takes three times longer with every alias, so a chain of sixty never came back.
+func TestDocumentAliasChainIsFollowedOnce(t *testing.T) {
+	for name, last := range map[string]string{
+		"leads nowhere": "{type: string}",
+		"cycle":         "{$ref: '#/components/schemas/a0/p'}",
+	} {
+		t.Run(name, func(t *testing.T) {
+			var source strings.Builder
+			source.WriteString("asyncapi: 3.1.0\ninfo: {title: aliases, version: '1'}\ncomponents:\n  schemas:\n")
+			for i := range 60 {
+				fmt.Fprintf(&source, "    a%d: {$ref: '#/components/schemas/a%d/p'}\n", i, i+1)
+			}
+			source.WriteString("    a60: " + last + "\n")
+			doc, err := NewDocument([]byte(source.String()))
+			require.NoError(t, err)
+			reported := fmt.Sprint(doc.Errors())
+			assert.Contains(t, reported, "`#/components/schemas/a1/p` does not exist")
+			assert.Contains(t, reported, "`#/components/schemas/a60/p` does not exist")
+		})
+	}
+}
+
+// x/p/r comes back to itself through y/q before its next prefix finds it. Only then can y/q be found as well.
+func TestDocumentAliasFoundAfterCycle(t *testing.T) {
+	schemas := []string{
+		"    y: {$ref: '#/components/schemas/x/p/r'}\n",
+		"    x: {$ref: '#/components/schemas/y/q', p: {$ref: '#/components/schemas/z'}}\n",
+	}
+	for _, order := range []string{schemas[0] + schemas[1], schemas[1] + schemas[0]} {
+		doc, err := NewDocument([]byte("asyncapi: 3.1.0\ninfo: {title: aliases, version: '1'}\ncomponents:\n  schemas:\n" + order + "    z: {r: {q: {type: string}}}\n"))
+		require.NoError(t, err)
+		assert.Empty(t, doc.Errors())
 	}
 }
 
@@ -177,4 +214,13 @@ components:
 			}
 		})
 	}
+}
+
+// Every prefix of a pointer is looked up, so one long pointer was work that grew with the square of its length.
+func TestDocumentAliasPointerLength(t *testing.T) {
+	started := time.Now()
+	doc, err := NewDocument([]byte("asyncapi: 3.1.0\ninfo: {title: aliases, version: '1'}\ncomponents:\n  schemas:\n    a: {$ref: '#" + strings.Repeat("/a", 20_000) + "'}\n"))
+	require.NoError(t, err)
+	assert.Contains(t, fmt.Sprint(doc.Errors()), "does not exist")
+	assert.Less(t, time.Since(started), 5*time.Second)
 }
