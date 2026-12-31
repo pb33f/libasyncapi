@@ -6,6 +6,7 @@ package asyncapi
 import (
 	"context"
 	"errors"
+	"maps"
 	"net/url"
 	"strconv"
 	"strings"
@@ -25,6 +26,10 @@ type referenceLocation struct {
 // Only errors for references proven to resolve are removed from Document.Errors.
 func repairReferenceAliases(rolodex *index.Rolodex) map[*index.IndexingError]bool {
 	resolved := make(map[*index.IndexingError]bool)
+	search := aliasSearch{
+		known:  make(map[referenceLocation]*index.Reference),
+		active: make(map[referenceLocation]bool),
+	}
 	for _, idx := range append(rolodex.GetIndexes(), rolodex.GetRootIndex()) {
 		if idx == nil {
 			continue
@@ -36,7 +41,7 @@ func repairReferenceAliases(rolodex *index.Rolodex) map[*index.IndexingError]boo
 			}
 			ref := issue.KeyNode.Value
 			location := fileReferenceLocation(idx, issue.KeyNode)
-			target := resolveThroughAliases(idx, location, make(map[referenceLocation]bool))
+			target := search.resolve(idx, location)
 			if target == nil {
 				continue
 			}
@@ -91,13 +96,41 @@ func removeRepairedAliasErrors(errs []error, resolved map[*index.IndexingError]b
 	return remaining
 }
 
-func resolveThroughAliases(idx *index.SpecIndex, ref string, active map[referenceLocation]bool) *index.Reference {
+// aliasSearch looks each location up once. Every prefix of a pointer can lead through the same alias, so looking again
+// each time multiplies the work with every alias in a chain.
+type aliasSearch struct {
+	known  map[referenceLocation]*index.Reference // nil for a location that leads nowhere
+	active map[referenceLocation]bool             // being looked up, and true once it was needed for its own lookup
+}
+
+func (s *aliasSearch) resolve(idx *index.SpecIndex, ref string) *index.Reference {
 	key := referenceLocation{idx, ref}
-	if active[key] || len(active) > 512 {
+	if target, ok := s.known[key]; ok {
+		return target
+	}
+	if _, ok := s.active[key]; ok {
+		s.active[key] = true
 		return nil
 	}
-	active[key] = true
-	defer delete(active, key)
+	if len(s.active) > 512 {
+		return nil
+	}
+	s.active[key] = false
+	target := s.follow(idx, ref)
+	if target != nil && s.active[key] {
+		// others may have led nowhere only because this location was not known yet.
+		maps.DeleteFunc(s.known, func(_ referenceLocation, found *index.Reference) bool { return found == nil })
+	}
+	delete(s.active, key)
+	s.known[key] = target
+	return target
+}
+
+// maxPointerParts bounds a pointer that is looked for behind aliases. Each of its prefixes is looked up, so the work
+// grows with the square of its length: 20,000 parts took nine seconds.
+const maxPointerParts = 512
+
+func (s *aliasSearch) follow(idx *index.SpecIndex, ref string) *index.Reference {
 	base, fragment, ok := strings.Cut(ref, "#")
 	if !ok {
 		return nil
@@ -107,6 +140,9 @@ func resolveThroughAliases(idx *index.SpecIndex, ref string, active map[referenc
 		return nil
 	}
 	parts := strings.Split(pointer[1:], "/")
+	if len(parts) > maxPointerParts {
+		return nil
+	}
 	for _, part := range parts {
 		for i := 0; i < len(part); i++ {
 			if part[i] == '~' {
@@ -149,7 +185,7 @@ func resolveThroughAliases(idx *index.SpecIndex, ref string, active map[referenc
 				next = fileReferenceLocation(owner, pointerChild(node, RefLabel))
 				resolved, nextOwner, _ := owner.SearchIndexForReferenceWithContext(context.Background(), next)
 				if resolved == nil {
-					resolved = resolveThroughAliases(owner, next, active)
+					resolved = s.resolve(owner, next)
 					if resolved != nil {
 						nextOwner = resolved.Index
 					}
